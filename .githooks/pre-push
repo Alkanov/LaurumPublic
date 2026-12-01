@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Secret scan before a push (LOV2 #11906). A hit = no push.
+#   As a git pre-push hook: git feeds "<lref> <lsha> <rref> <rsha>" lines on stdin.
+#   By hand:  agents/secret-prepush.sh [<rev-range>]   (default: commits not on any remote)
+# Prints commit, file and rule name only; never the value.
+# Uses gitleaks when installed; else the pattern set below (same families as LOV2
+# tools/check_secrets_usage.py plus token formats). Extra fixed strings to block: one per
+# line in $SECRET_PREPUSH_KNOWN (default /root/lov2-dev/.secrets/prepush-known.txt, 0600).
+# False hit on a line you checked: add "secret-prepush:allow" on that line.
+set -euo pipefail
+Z=0000000000000000000000000000000000000000
+ranges=()
+[ "$(basename "$0")" = pre-push ] && set --   # as a hook git passes <remote> <url>
+if [ $# -gt 0 ]; then
+  ranges=("$@")
+elif [ ! -t 0 ]; then
+  while read -r _lref lsha _rref rsha; do
+    [ -z "${lsha:-}" ] || [ "$lsha" = "$Z" ] && continue          # branch delete
+    if [ "$rsha" = "$Z" ]; then ranges+=("$lsha --not --remotes")
+    else ranges+=("$rsha..$lsha"); fi
+  done
+fi
+[ ${#ranges[@]} -eq 0 ] && ranges=("HEAD --not --remotes")
+
+if command -v gitleaks >/dev/null 2>&1; then
+  rc=0
+  for r in "${ranges[@]}"; do
+    gitleaks git --no-banner --redact --log-opts="$r" . || rc=1
+  done
+  [ $rc -eq 0 ] || { echo "secret-prepush: gitleaks hit -> push blocked" >&2; exit 1; }
+  exit 0
+fi
+
+known="${SECRET_PREPUSH_KNOWN:-/root/lov2-dev/.secrets/prepush-known.txt}"
+for r in "${ranges[@]}"; do
+  # shellcheck disable=SC2086
+  git log -p --no-color --no-ext-diff --format='commit %H' $r
+done | KNOWN="$known" python3 -c '
+import os, re, sys
+RULES = [
+  ("github-token", r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"),
+  ("github-oauth-basic", r"\b[0-9a-f]{40}:x-oauth-basic\b|x-oauth-basic:[0-9a-f]{40}\b"),
+  ("curl-literal-user", r"curl\b.*\s-u\s+[\"\x27]?[^\s$\"\x27{][^\s:]*:[^\s$\"\x27{]"),
+  ("url-credentials", r"[a-z][a-z0-9+.-]*://[^/\s:@$]+:[^/\s@${]+@"),
+  ("private-key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+  ("aws-key", r"\bAKIA[0-9A-Z]{16}\b"),
+  ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+  ("slack-token", r"\bxox[abprs]-[0-9A-Za-z-]{10,}"),
+  ("discord-webhook", r"discord(app)?\.com/api/webhooks/\d+/[\w-]{20,}"),
+  ("api-key-sk", r"\bsk-(ant-|or-)?[A-Za-z0-9_-]{20,}"),
+  ("secret-assignment",
+   r"(?i)(?<![{$\w])[A-Z0-9_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY)[\"\x27]?\s*[:=]\s*"
+   r"(?P<v>\"[^\"\s]{3,}\"|\x27[^\x27\s]{3,}\x27|[^\s\"\x27#$<{?:-][^\s#]{2,})"),
+]
+RULES = [(n, re.compile(p)) for n, p in RULES]
+TEMPLATE = re.compile(r"(?i)^[\"\x27]?(\$|<|change[-_]?me|your[-_]|example|placeholder|dummy|fake|xxx|\*\*\*|redacted|none|null|true|false|os\.environ|process\.env|getenv|env\(|secrets\.|vars\.|fixture|test|sample|foo|bar|yes|no|on|off|\(|\[|%)([^\w]|$)")
+HTML = re.compile(r"(?i)\.html?$")  # cf-beacon tokens and prose; web secrets live in php/env
+CONFIG = re.compile(r"(?i)(\.(env|ya?ml|conf|cnf|ini|toml|properties|sh)$|dockerfile|\.env\.)")
+def literal(v, path):
+    # A secret value is a literal: a quoted string anywhere, an unquoted word only in config files.
+    if TEMPLATE.match(v) or HTML.search(path): return False
+    if v[0] in "\"\x27": return True
+    return bool(CONFIG.search(path)) and not re.search(r"[(.\[,)/]", v)
+known = []
+try:
+    known = [l.strip() for l in open(os.environ["KNOWN"]) if len(l.strip()) >= 8]
+except OSError:
+    pass
+commit = path = "?"; hits = set()
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8", "replace").rstrip("\n")
+    if line.startswith("commit "): commit = line[7:19]; continue
+    if line.startswith("+++ "): path = line[6:] if line.startswith("+++ b/") else line[4:]; continue
+    if not line.startswith("+") or "secret-prepush:allow" in line: continue
+    body = line[1:]
+    comment = body.lstrip().startswith(("#", "//", ";", "*", "<!--"))
+    for name, rx in RULES:
+        m = rx.search(body)
+        if not m: continue
+        if name == "secret-assignment" and (comment or not literal(m.group("v"), path)): continue
+        hits.add((commit, path, name))
+    if any(k in body for k in known): hits.add((commit, path, "known-secret"))
+for c, p, n in sorted(hits):
+    print(f"secret-prepush: HIT {n}  commit {c}  file {p}", file=sys.stderr)
+if hits:
+    print(f"secret-prepush: {len(hits)} hit(s) -> push blocked. Remove the value, use an env/secret file.", file=sys.stderr)
+    sys.exit(1)
+'
