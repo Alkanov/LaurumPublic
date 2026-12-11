@@ -111,3 +111,31 @@ event_groups:
         multiplier: 2.0
       - eventName: grind_gold
         multiplier: 1.5
+
+  # First Laurum 3.0 weekend (portal 20261211-105029). The golden-hour group MUST stay above the weekend group:
+  # the server uses the FIRST active group of an effect in this file (game_event_manager.is_event_on), so in a
+  # golden hour kill experience is x3 and material quantity x2; outside it the weekend group gives x2 and x1.5.
+  # Golden hours: 60 min on / 180 min off from 2020-01-01 00:00 UTC = 00, 04, 08, 12, 16, 20 UTC.
+  laurum3_golden_hours_20261211:
+    description: "Golden Hour: kill experience x3 and material drops x2 for one hour, every 4 hours."
+    startUTC: 2026-12-11T18:00:00Z
+    endUTC: 2026-12-14T06:00:00Z
+    duration_minutes: 60
+    cooldown_minutes: 180
+    effects:
+      - eventName: grind_exp
+        multiplier: 3.0
+      - eventName: mat_drop
+        multiplier: 2.0
+
+  laurum3_weekend_20261211:
+    description: "Laurum 3.0 Weekend: kill experience x2, quest experience x2, material drops x1.5."
+    startUTC: 2026-12-11T18:00:00Z
+    endUTC: 2026-12-14T06:00:00Z
+    effects:
+      - eventName: grind_exp
+        multiplier: 2.0
+      - eventName: quest_exp
+        multiplier: 2.0
+      - eventName: mat_drop
+        multiplier: 1.5
